@@ -20,12 +20,15 @@
 //! reply carries the level-2 key, wrapped for the cipher its `cipher_id`
 //! names; [`Session::establish_level2`] has the caller fetch that cipher's
 //! private keys from the cloud and unwraps it. A device that offers no
-//! level-2 key — a reply too short to hold one (the Smart Lock C220,
-//! T8506, answers a result code, -103), or one naming a cipher the cloud
-//! has no keys for — has its `SET_PAYLOAD` commands sealed at level 1
-//! (AES-128-ECB under the key derived from serial and P2P id, sign code
-//! 1), as eufy-security-client (MIT) does: its `CMD_GATEWAYINFO` handler
-//! sets level 1 whenever `getCipher` finds no such cipher.
+//! level-2 key is commanded as eufy-security-client (MIT) commands it:
+//! a reply on the DATA channel too short to hold a key — a result, as the
+//! Smart Lock C220 (T8506) answers -103, invalid command — leaves that
+//! client's session unencrypted (its key handler reads CONTROL only), so
+//! `SET_PAYLOAD` goes as plain JSON at sign code 0; a short reply on the
+//! CONTROL channel, or one naming a cipher the cloud has no keys for, has
+//! it sealed at level 1 (AES-128-ECB under the key derived from serial and
+//! P2P id, sign code 1), as that client's `CMD_GATEWAYINFO` handler sets
+//! level 1 whenever `getCipher` finds no such cipher.
 //!
 //! Ported from mega-yfue/eufy-sdk (Apache-2.0),
 //! `src/transport/p2p/p2p-session.ts`. Left out: media, talkback, the
@@ -126,11 +129,43 @@ enum Level2 {
     /// AES-128-ECB in the level-1 layout, from a cipher's RSA key; it seals
     /// `SET_PAYLOAD` commands only.
     Ecb([u8; 16]),
-    /// The device offers no level-2 key (its gateway reply is too short to
-    /// hold one, or names a cipher the cloud has no keys for): `SET_PAYLOAD`
-    /// is sealed under the level-1 key at sign code 1, as
-    /// eufy-security-client falls back to level 1 there.
+    /// The device offers no level-2 key on the CONTROL channel (its
+    /// gateway reply there is too short to hold one, or names a cipher the
+    /// cloud has no keys for): `SET_PAYLOAD` is sealed under the level-1
+    /// key at sign code 1, as eufy-security-client falls back to level 1
+    /// there.
     Level1,
+    /// The device answered the gateway prompt with a result on the DATA
+    /// channel (the Smart Lock C220 answers -103, invalid command): it
+    /// takes `SET_PAYLOAD` as plain JSON at sign code 0, as
+    /// eufy-security-client sends it — that client's key handler reads
+    /// CONTROL only, so its session stays unencrypted.
+    Clear,
+}
+
+/// How the session seals `SET_PAYLOAD` commands, once negotiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Seal {
+    /// Not negotiated yet.
+    #[default]
+    None,
+    /// Plain JSON (the device answered the gateway prompt with a result).
+    Clear,
+    /// The level-1 key (no level-2 key on offer).
+    Level1,
+    /// A level-2 key.
+    Level2,
+}
+
+impl std::fmt::Display for Seal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Seal::None => "unsealed (no gateway answer)",
+            Seal::Clear => "in the clear",
+            Seal::Level1 => "at level 1",
+            Seal::Level2 => "at level 2",
+        })
+    }
 }
 
 /// Per-data-type inbound sequencing and reassembly.
@@ -151,7 +186,8 @@ pub struct Session {
     level1_key: [u8; 16],
     level2: Level2,
     level2_counter: u32,
-    gateway: Option<Vec<u8>>,
+    /// The gateway reply, opened, and the packet data type it came on.
+    gateway: Option<(Vec<u8>, u8)>,
     gateway_settled: bool,
     inbound: HashMap<u8, Inbound>,
     events: VecDeque<Event>,
@@ -494,7 +530,17 @@ impl Session {
 
     /// Whether a level-2 key is held that seals `SET_PAYLOAD` commands.
     pub fn has_level2(&self) -> bool {
-        !matches!(self.level2, Level2::None | Level2::Level1)
+        !matches!(self.level2, Level2::None | Level2::Level1 | Level2::Clear)
+    }
+
+    /// How `SET_PAYLOAD` commands are sealed.
+    pub fn seal(&self) -> Seal {
+        match self.level2 {
+            Level2::None => Seal::None,
+            Level2::Clear => Seal::Clear,
+            Level2::Level1 => Seal::Level1,
+            Level2::Gcm(_) | Level2::Ecb(_) => Seal::Level2,
+        }
     }
 
     fn ping(&mut self) {
@@ -546,6 +592,12 @@ impl Session {
         .to_string();
         match self.level2.clone() {
             Level2::None => None,
+            Level2::Clear => Some(codec::command_body(
+                value.as_bytes(),
+                channel,
+                0,
+                [0x01, 0x00],
+            )),
             Level2::Level1 => Some(codec::command_body(
                 &codec::ecb_encrypt(&codec::zero_pad(value.as_bytes()), &self.level1_key),
                 channel,
@@ -604,9 +656,9 @@ impl Session {
             let deadline = now_plus(grace);
             while Instant::now() < deadline && !self.gateway_settled {
                 self.pump(now_plus(Duration::from_millis(100)))?;
-                if let Some(payload) = self.gateway.take() {
+                if let Some((payload, kind)) = self.gateway.take() {
                     self.gateway_settled = true;
-                    match self.negotiate(&payload, resolve) {
+                    match self.negotiate(&payload, kind, resolve) {
                         Ok(()) => return Ok(()),
                         Err(error) => last_error = error,
                     }
@@ -619,10 +671,15 @@ impl Session {
     fn negotiate(
         &mut self,
         payload: &[u8],
+        kind: u8,
         resolve: &mut dyn FnMut(u16) -> Result<Option<CipherKeys>, String>,
     ) -> Result<(), String> {
         if codec::gateway_holds_no_key(payload) {
-            self.level2 = Level2::Level1;
+            self.level2 = if kind == data_type::DATA {
+                Level2::Clear
+            } else {
+                Level2::Level1
+            };
             return Ok(());
         }
         let cipher_id = codec::gateway_cipher_id(payload);
@@ -821,11 +878,11 @@ impl Session {
             || (!rest.is_empty() && rest.len() < 4 && codec::MAGIC.starts_with(rest));
         state.pending = if keep { rest.to_vec() } else { Vec::new() };
         for (header, payload) in frames {
-            self.handle_frame(header, payload);
+            self.handle_frame(kind, header, payload);
         }
     }
 
-    fn handle_frame(&mut self, header: codec::FrameHeader, payload: Vec<u8>) {
+    fn handle_frame(&mut self, kind: u8, header: codec::FrameHeader, payload: Vec<u8>) {
         let media = header.command == 1300 || header.command == 1301;
         let opened = match (media, header.sign_code, &self.level2) {
             (true, _, _) => None,
@@ -841,7 +898,7 @@ impl Session {
             && self.level2 == Level2::None
             && !self.gateway_settled
         {
-            self.gateway = Some(data.clone());
+            self.gateway = Some((data.clone(), kind));
         }
         let text = codec::nul_terminated(&data);
         let json = text
@@ -1190,13 +1247,12 @@ mod tests {
     }
 
     /// Answer the gateway prompt with `reply`, sealed at level 1 as the
-    /// device seals it.
-    fn answer_gateway(session: &mut Session, reply: &[u8]) {
+    /// device seals it, on the packet data type `kind` (DATA or CONTROL).
+    fn answer_gateway(session: &mut Session, kind: u8, reply: &[u8]) {
         let sealed = codec::ecb_encrypt(&codec::zero_pad(reply), &session.level1_key);
-        deliver(
-            session,
-            &data_packet(0, &frame(CMD_GATEWAYINFO, 255, 1, &sealed)),
-        );
+        let mut packet = data_packet(0, &frame(CMD_GATEWAYINFO, 255, 1, &sealed));
+        packet[5] = kind;
+        deliver(session, &packet);
     }
 
     fn assert_sealed_at_level_one(session: &mut Session, device: &UdpSocket) {
@@ -1215,18 +1271,63 @@ mod tests {
         );
     }
 
-    /// A Smart Lock C220 (T8506) answers the gateway prompt with a bare
-    /// result, -103 (invalid command), sealed at level 1 and padded to a
-    /// block — not a key envelope. Its first two bytes read as a cipher id
-    /// (0xff99 = 65433) that the cloud does not have, which refused every
-    /// lock command. The device offers no level-2 key, and its commands are
-    /// sealed at level 1, as eufy-security-client seals them to it: that
-    /// client sets level 1 whenever the cloud has no keys for the cipher a
-    /// gateway reply names.
+    /// The Smart Lock C220 (T8506) answers the gateway prompt with a
+    /// result, -103 (invalid command), on the DATA channel. It offers no
+    /// key, and eufy-security-client — whose maintainer drives a C220 —
+    /// leaves its session unencrypted then: only a `CMD_GATEWAYINFO` on the
+    /// CONTROL channel reaches its key handler, a result on DATA is dropped
+    /// with `encryption` still `NONE`, and `buildCommandWithStringTypePayload`
+    /// sends `SET_PAYLOAD` as plain JSON (channel byte `[ch, 0]`, no
+    /// padding). Sealing it at level 1 instead was taken (every send ACKed)
+    /// and never carried out: the live fault after IronNest a69a514/0e568b4.
     #[test]
-    fn a_gateway_answer_that_is_a_result_code_means_commands_go_at_level_one() {
+    fn a_result_on_the_data_channel_means_commands_go_in_the_clear() {
+        for reply in [
+            (-103i32).to_le_bytes().to_vec(),
+            vec![0x99, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00],
+        ] {
+            let (mut session, device) = pair();
+            answer_gateway(&mut session, data_type::DATA, &reply);
+            session
+                .establish_level2(
+                    &mut |id| panic!("a result code names no cipher (asked for {id})"),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            assert!(!session.has_level2());
+            assert_eq!(session.seal(), Seal::Clear);
+            let seq = session
+                .send_control_level2(1940, 0, "acct", &json!({"apiCommand": 6018}), 0)
+                .unwrap();
+            // eufy-security-client's bytes for the same command:
+            // buildCommandHeader(seq, CMD_SET_PAYLOAD) ‖
+            // buildCommandWithStringTypePayload(NONE, …, value, channel 0).
+            let value = br#"{"account_id":"acct","cmd":1940,"mChannel":0,"mValue3":0,"payload":{"apiCommand":6018}}"#;
+            let mut expected = vec![0xd1, 0x00];
+            expected.extend_from_slice(&seq.to_be_bytes());
+            expected.extend_from_slice(b"XZYH");
+            expected.extend_from_slice(&1350u16.to_le_bytes());
+            expected.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            expected.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            expected.extend_from_slice(value);
+            let mut buf = [0u8; 1024];
+            let sent = loop {
+                let (len, _) = device.recv_from(&mut buf).unwrap();
+                if codec::has_header(&buf[..len], request::DATA) {
+                    break buf[..len].to_vec();
+                }
+            };
+            assert_eq!(sent, codec::frame_message(request::DATA, &expected));
+        }
+    }
+
+    /// The same short answer on the CONTROL channel reaches
+    /// eufy-security-client's key handler, whose `getCipher` finds no such
+    /// cipher and sets level 1: so does this.
+    #[test]
+    fn a_short_answer_on_the_control_channel_means_commands_go_at_level_one() {
         let (mut session, device) = pair();
-        answer_gateway(&mut session, &(-103i32).to_le_bytes());
+        answer_gateway(&mut session, data_type::CONTROL, &(-103i32).to_le_bytes());
         session
             .establish_level2(
                 &mut |id| panic!("a result code names no cipher (asked for {id})"),
@@ -1253,7 +1354,7 @@ mod tests {
                 .collect(),
         ] {
             let (mut session, device) = pair();
-            answer_gateway(&mut session, &reply);
+            answer_gateway(&mut session, data_type::CONTROL, &reply);
             session
                 .establish_level2(
                     &mut |id| panic!("{reply:02x?} holds no key (asked for {id})"),
@@ -1272,7 +1373,7 @@ mod tests {
         let (mut session, device) = pair();
         let mut reply = vec![0x99, 0xff, 0, 0];
         reply.resize(codec::SHORTEST_KEY_ENVELOPE, 0x33);
-        answer_gateway(&mut session, &reply);
+        answer_gateway(&mut session, data_type::CONTROL, &reply);
         let mut asked = Vec::new();
         session
             .establish_level2(
@@ -1294,7 +1395,7 @@ mod tests {
         let (mut session, _device) = pair();
         let mut reply = vec![9, 0, 0, 0];
         reply.resize(codec::SHORTEST_KEY_ENVELOPE, 0x33);
-        answer_gateway(&mut session, &reply);
+        answer_gateway(&mut session, data_type::CONTROL, &reply);
         let error = session
             .establish_level2(
                 &mut |_| Err("the cloud timed out".into()),

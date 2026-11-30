@@ -15,9 +15,9 @@
 //!
 //! A device with a P2P id is driven over P2P (the SDK's `routeCommand`):
 //! the session goes to the device's station — the device itself when it
-//! stands alone — the level-2 key is negotiated (a T8506 offers none, and
-//! takes the envelope sealed at level 1 as eufy-security-client sends it),
-//! and the frame goes inside
+//! stands alone — the level-2 key is negotiated (a T8506 offers none: it
+//! answers the prompt with a result and takes the envelope as plain JSON,
+//! as eufy-security-client sends it), and the frame goes inside
 //! a `SET_PAYLOAD` (1350) envelope
 //! `{account_id, cmd: 1940, mChannel, mValue3: 0, payload: {apiCommand: 6018,
 //! lock_payload, seq_num, time}}`, sent five times 200 ms apart as the SDK
@@ -254,11 +254,16 @@ pub struct Actuation {
     /// key time it carries. Its status byte, signed, is 0 when the lock
     /// did it (eufy-security-client's reading); any other is a refusal.
     pub reply: Option<ff09::Reply>,
+    /// How the command was sealed ([`p2p::Seal::None`] when not recorded).
+    pub seal: p2p::Seal,
 }
 
 impl std::fmt::Display for Actuation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} sends acknowledged", self.acknowledged_sends)?;
+        if self.seal != p2p::Seal::None {
+            write!(f, " {}", self.seal)?;
+        }
         if let Some(code) = self.result_code {
             write!(f, ", result {code}")?;
         }
@@ -376,6 +381,7 @@ impl Replies {
             acknowledged_sends: self.acked.len(),
             result_code: self.result,
             reply,
+            seal: p2p::Seal::None,
         })
     }
 }
@@ -477,7 +483,11 @@ impl Cloud {
             session.pump(Instant::now() + Duration::from_millis(100))?;
             drain(session, &mut replies);
         }
-        replies.finish(who)
+        let seal = session.seal();
+        replies
+            .finish(who)
+            .map(|actuation| Actuation { seal, ..actuation })
+            .map_err(|error| format!("{error} (sent {seal})"))
     }
 }
 
@@ -652,7 +662,8 @@ mod tests {
             Actuation {
                 acknowledged_sends: 1,
                 result_code: None,
-                reply: None
+                reply: None,
+                seal: p2p::Seal::None,
             }
         );
     }
@@ -807,8 +818,17 @@ mod tests {
             acknowledged_sends: 5,
             result_code: None,
             reply: None,
+            seal: p2p::Seal::None,
         };
         assert_eq!(none.to_string(), "5 sends acknowledged, no answer");
+        let clear = Actuation {
+            seal: p2p::Seal::Clear,
+            ..none.clone()
+        };
+        assert_eq!(
+            clear.to_string(),
+            "5 sends acknowledged in the clear, no answer"
+        );
         let answered = Actuation {
             acknowledged_sends: 2,
             result_code: Some(0),
@@ -816,6 +836,7 @@ mod tests {
                 status: 0,
                 fields: vec![],
             }),
+            seal: p2p::Seal::None,
         };
         assert_eq!(
             answered.to_string(),

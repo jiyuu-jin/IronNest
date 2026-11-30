@@ -7,4 +7,4 @@
 pub mod codec;
 pub mod session;
 
-pub use session::{CipherKeys, Config, Event, Session};
+pub use session::{CipherKeys, Config, Event, Seal, Session};
