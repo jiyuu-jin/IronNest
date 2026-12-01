@@ -9,7 +9,7 @@
 //! token and session key can be kept ([`Session`]) and resumed, so a
 //! restart does not sign in (or ask for a code) again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -225,6 +225,52 @@ fn now_secs() -> String {
         .to_string()
 }
 
+/// How long before the expiry the cloud gave a DSK key is asked for again.
+const DSK_RENEW_BEFORE_SECS: u64 = 5 * 60;
+/// How long a DSK key the cloud gave no expiry for is kept.
+const DSK_KEEP_UNDATED_SECS: u64 = 60 * 60;
+
+/// Each station's DSK key as last given, until shortly before it expires
+/// (eufy-security-client's `renewDSKKey` keeps it the same way), so a lock
+/// command is not one HTTPS round trip slower for asking again. One entry
+/// per station the account commands: bounded by the account's devices.
+#[derive(Debug, Clone, Default)]
+struct DskKeys {
+    /// Station serial → (key, kept until, Unix seconds).
+    kept: HashMap<String, (String, u64)>,
+}
+
+impl DskKeys {
+    fn get(&self, station: &str, now: u64) -> Option<String> {
+        self.kept
+            .get(station)
+            .filter(|(_, until)| now < *until)
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Keep `key`, which the cloud said expires at `expiration` (Unix
+    /// seconds, or milliseconds when it reads as such; `None`: not said).
+    fn put(&mut self, station: &str, (key, expiration): (String, Option<u64>), now: u64) {
+        let until = match expiration {
+            // Past the year 33658 in seconds: milliseconds.
+            Some(at) if at > 1_000_000_000_000 => (at / 1000).saturating_sub(DSK_RENEW_BEFORE_SECS),
+            Some(at) => at.saturating_sub(DSK_RENEW_BEFORE_SECS),
+            None => now + DSK_KEEP_UNDATED_SECS,
+        };
+        self.kept.insert(station.to_string(), (key, until));
+    }
+
+    fn forget(&mut self, station: &str) {
+        self.kept.remove(station);
+    }
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// A client of the eufy cloud.
 pub struct Cloud {
     config: Config,
@@ -238,6 +284,8 @@ pub struct Cloud {
     /// The acting name the sign-in (or the kept session) named.
     account_name: String,
     agent: ureq::Agent,
+    /// DSK keys as last given, per station ([`DskKeys`]).
+    dsk_keys: DskKeys,
 }
 
 impl Cloud {
@@ -253,6 +301,7 @@ impl Cloud {
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(20))
                 .build(),
+            dsk_keys: DskKeys::default(),
         }
     }
 
@@ -647,16 +696,30 @@ impl Cloud {
         self.post_signed(&host, path, body, true)
     }
 
-    /// A station's DSK key, which the P2P cloud lookup carries.
+    /// A station's DSK key, which the P2P cloud lookup carries: the one
+    /// last given while it is good ([`DskKeys`]), else asked for.
     pub fn dsk_key(&mut self, station_serial: &str) -> Result<String, String> {
+        let now = unix_secs();
+        if let Some(key) = self.dsk_keys.get(station_serial, now) {
+            return Ok(key);
+        }
         let body = json!({
             "device_dsks": [{"invalid_dsk": "", "device_sn": station_serial, "category": "eufy_security"}],
             "invalid_dsks": {station_serial: ""},
             "station_sns": [station_serial],
         });
         let answer = self.request("devicerelation", "/app/devicerelation/get_dsk_keys", &body)?;
-        dsk_of(&answer, station_serial)
-            .ok_or_else(|| format!("the cloud gave no DSK key for {station_serial}"))
+        let given = dsk_of(&answer, station_serial)
+            .ok_or_else(|| format!("the cloud gave no DSK key for {station_serial}"))?;
+        let key = given.0.clone();
+        self.dsk_keys.put(station_serial, given, now);
+        Ok(key)
+    }
+
+    /// Ask the cloud for the station's DSK key afresh next time (a
+    /// connection that could not be made may have carried a stale one).
+    pub fn forget_dsk_key(&mut self, station_serial: &str) {
+        self.dsk_keys.forget(station_serial);
     }
 
     /// A cipher's private keys (`/v3/app/cipher/get_ciphers`); `user_id`
@@ -720,17 +783,20 @@ impl Cloud {
     }
 }
 
-/// The DSK key for `station` out of a `get_dsk_keys` answer.
-fn dsk_of(answer: &Value, station: &str) -> Option<String> {
-    answer
+/// The DSK key for `station` out of a `get_dsk_keys` answer, and the
+/// expiry it carries, if any.
+fn dsk_of(answer: &Value, station: &str) -> Option<(String, Option<u64>)> {
+    let entry = answer
         .get("device_dsks")?
         .as_array()?
         .iter()
-        .find(|entry| entry.get("device_sn").and_then(Value::as_str) == Some(station))?
+        .find(|entry| entry.get("device_sn").and_then(Value::as_str) == Some(station))?;
+    let key = entry
         .get("dsk_key")?
         .as_str()
-        .filter(|key| !key.is_empty())
-        .map(str::to_string)
+        .filter(|key| !key.is_empty())?
+        .to_string();
+    Some((key, entry.get("expiration").and_then(Value::as_u64)))
 }
 
 /// A cipher's keys out of a `get_ciphers` answer (a list, or one under
@@ -963,8 +1029,12 @@ mod tests {
             {"device_sn": "T8000P0000000000", "dsk_key": "XXXXXXXXXXXXXXXXXXXX", "expiration": 1}
         ]});
         assert_eq!(
-            dsk_of(&answer, "T8000P0000000000").as_deref(),
-            Some("XXXXXXXXXXXXXXXXXXXX")
+            dsk_of(&answer, "T8000P0000000000"),
+            Some(("XXXXXXXXXXXXXXXXXXXX".to_string(), Some(1)))
+        );
+        assert_eq!(
+            dsk_of(&answer, "T8000P0000000001"),
+            Some(("AAAA".to_string(), None))
         );
         assert_eq!(dsk_of(&answer, "T8000P0000000002"), None);
         assert_eq!(
@@ -974,6 +1044,45 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A command asks the cloud for the station's DSK key once, then
+    /// reuses it until shortly before the expiry the cloud gave
+    /// (eufy-security-client's `renewDSKKey`): one HTTPS round trip less
+    /// in front of every lock command.
+    #[test]
+    fn a_dsk_key_is_kept_until_shortly_before_it_expires() {
+        let mut kept = DskKeys::default();
+        assert_eq!(kept.get("S", 1_000), None, "nothing asked yet");
+        kept.put("S", ("K".to_string(), Some(1_000 + 3_600)), 1_000);
+        assert_eq!(kept.get("S", 1_000).as_deref(), Some("K"));
+        assert_eq!(
+            kept.get("S", 1_000 + 3_600 - DSK_RENEW_BEFORE_SECS - 1)
+                .as_deref(),
+            Some("K")
+        );
+        assert_eq!(
+            kept.get("S", 1_000 + 3_600 - DSK_RENEW_BEFORE_SECS),
+            None,
+            "renewed before it expires"
+        );
+        assert_eq!(kept.get("other", 1_000), None, "kept per station");
+        // No expiry given: kept for an hour at most.
+        kept.put("T", ("J".to_string(), None), 5_000);
+        assert_eq!(
+            kept.get("T", 5_000 + DSK_KEEP_UNDATED_SECS - 1).as_deref(),
+            Some("J")
+        );
+        assert_eq!(kept.get("T", 5_000 + DSK_KEEP_UNDATED_SECS), None);
+        // An expiry in milliseconds is read as such, not as a far future.
+        let now = 1_796_000_000;
+        kept.put("M", ("L".to_string(), Some((now + 3_600) * 1000)), now);
+        assert_eq!(kept.get("M", now).as_deref(), Some("L"));
+        assert_eq!(kept.get("M", now + 3_600), None);
+        // Forgetting one (a lookup that failed with it) asks again.
+        kept.put("S", ("K".to_string(), Some(1_000 + 3_600)), 1_000);
+        kept.forget("S");
+        assert_eq!(kept.get("S", 1_000), None);
     }
 
     #[test]

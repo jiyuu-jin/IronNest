@@ -50,7 +50,10 @@ use crate::cloud::{Cloud, Device};
 use crate::ff09;
 use crate::p2p::{self, Event, Session, codec};
 
-/// Sends of one actuation (the SDK's `DIRECT_CMD_SENDS`).
+/// Sends of one actuation at most (the SDK's `DIRECT_CMD_SENDS`). The
+/// sends stop at the first the lock acknowledges (eufy-security-client
+/// sends a command once and retransmits only until it is ACKed): a lock
+/// that took the first is not handed four copies to wake its radio for.
 const SENDS: usize = 5;
 const SEND_SPACING: Duration = Duration::from_millis(200);
 /// How long after the last send the lock's answer is waited for (it answers
@@ -256,6 +259,46 @@ pub struct Actuation {
     pub reply: Option<ff09::Reply>,
     /// How the command was sealed ([`p2p::Seal::None`] when not recorded).
     pub seal: p2p::Seal,
+    /// Where the time went, from the start of the command.
+    pub timings: Timings,
+}
+
+/// When each part of a command finished, in milliseconds from its start
+/// (`None`: not reached, or not recorded). What a slow command is read by:
+/// the cloud's DSK key, the P2P connection, the key exchange, the first
+/// send the lock acknowledged, and the lock's own answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Timings {
+    pub dsk_ms: Option<u64>,
+    pub connected_ms: Option<u64>,
+    pub keyed_ms: Option<u64>,
+    pub delivered_ms: Option<u64>,
+    pub answered_ms: Option<u64>,
+}
+
+impl std::fmt::Display for Timings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts = [
+            ("key", self.dsk_ms),
+            ("connected", self.connected_ms),
+            ("keyed", self.keyed_ms),
+            ("delivered", self.delivered_ms),
+            ("answered", self.answered_ms),
+        ];
+        let mut first = true;
+        for (name, at) in parts {
+            if let Some(at) = at {
+                write!(
+                    f,
+                    "{}{name} {:.1}s",
+                    if first { "" } else { ", " },
+                    at as f64 / 1000.0
+                )?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Display for Actuation {
@@ -271,7 +314,11 @@ impl std::fmt::Display for Actuation {
             Some(reply) => write!(f, ", the lock answered {}", reply.status as i8),
             None if self.result_code.is_none() => write!(f, ", no answer"),
             None => write!(f, ", no answer from the lock itself"),
+        }?;
+        if self.timings != Timings::default() {
+            write!(f, " ({})", self.timings)?;
         }
+        Ok(())
     }
 }
 
@@ -291,6 +338,9 @@ pub struct Replies {
     acked: BTreeSet<u16>,
     result: Option<i32>,
     answer: Option<LockAnswer>,
+    /// When the first send was acknowledged, and the lock answered.
+    delivered_at: Option<Instant>,
+    answered_at: Option<Instant>,
 }
 
 impl Replies {
@@ -309,6 +359,7 @@ impl Replies {
         match event {
             Event::Acked(seq) if self.sent.contains(seq) => {
                 self.acked.insert(*seq);
+                self.delivered_at.get_or_insert_with(Instant::now);
             }
             Event::CommandResult { code, channel: on } if *on == channel => {
                 if self.result.is_none_or(|kept| kept >= 0) {
@@ -328,6 +379,7 @@ impl Replies {
                     && lock_answer
                     && !kept_is_ours
                 {
+                    self.answered_at.get_or_insert_with(Instant::now);
                     self.answer = Some(LockAnswer {
                         payload: lock_payload.to_string(),
                         time,
@@ -341,6 +393,11 @@ impl Replies {
             }
             _ => {}
         }
+    }
+
+    /// Whether a send has been acknowledged, so no more are sent.
+    pub fn delivered(&self) -> bool {
+        !self.acked.is_empty()
     }
 
     /// Whether nothing more is worth waiting for: a send was delivered and
@@ -382,6 +439,7 @@ impl Replies {
             result_code: self.result,
             reply,
             seal: p2p::Seal::None,
+            timings: Timings::default(),
         })
     }
 }
@@ -429,22 +487,37 @@ impl Cloud {
             .map(str::to_string)
             .or_else(|| self.user_id().map(str::to_string))
             .ok_or("not signed in")?;
+        let started = Instant::now();
+        let since = move || Some(started.elapsed().as_millis() as u64);
+        let dsk_key = self.dsk_key(&station_serial).ok();
+        let mut timings = Timings {
+            dsk_ms: since(),
+            ..Timings::default()
+        };
         let config = p2p::Config {
             serial: station_serial.clone(),
             p2p_did,
             lookup_servers: lookup_servers(&station.raw),
-            dsk_key: self.dsk_key(&station_serial).ok(),
+            dsk_key,
             local_address: lan_address(&station.raw),
             broadcast: true,
         };
-        let mut session = Session::connect(config)?;
+        let mut session = match Session::connect(config) {
+            Ok(session) => session,
+            Err(error) => {
+                // A stale DSK key could be why; the next command asks afresh.
+                self.forget_dsk_key(&station_serial);
+                return Err(format!("{error} (after {timings})"));
+            }
+        };
+        timings.connected_ms = since();
         let result = self.actuate(
             &mut session,
             &who,
             &account_id,
-            &station_serial,
-            channel,
+            (&station_serial, channel),
             (locked, padding_of(device)),
+            (started, timings),
         );
         session.close();
         result
@@ -455,15 +528,19 @@ impl Cloud {
         session: &mut Session,
         who: &ff09::Identity,
         account_id: &str,
-        station_serial: &str,
-        channel: u8,
+        (station_serial, channel): (&str, u8),
         (locked, padding): (bool, ff09::Padding),
+        (started, mut timings): (Instant, Timings),
     ) -> Result<Actuation, String> {
+        let since = |at: Instant| Some(at.saturating_duration_since(started).as_millis() as u64);
         let cipher_user = account_id.to_string();
-        session.establish_level2(
-            &mut |cipher_id| self.cipher_keys(cipher_id, &cipher_user, station_serial),
-            p2p::session::LEVEL2_GRACE,
-        )?;
+        session
+            .establish_level2(
+                &mut |cipher_id| self.cipher_keys(cipher_id, &cipher_user, station_serial),
+                p2p::session::LEVEL2_GRACE,
+            )
+            .map_err(|error| format!("{error} (after {timings})"))?;
+        timings.keyed_ms = since(Instant::now());
         let frame = ff09::lock_frame_now(locked, who, padding)?;
         let (cmd, payload, m_value3) = transfer_command(&frame);
         let mut replies = Replies::default();
@@ -475,8 +552,16 @@ impl Cloud {
         for _ in 0..SENDS {
             replies
                 .sent(session.send_control_level2(cmd, channel, account_id, &payload, m_value3)?);
-            session.pump(Instant::now() + SEND_SPACING)?;
-            drain(session, &mut replies);
+            // Pumped until acknowledged or the spacing is up, whichever is
+            // first: the ACK of a lock nearby arrives in milliseconds.
+            let next = Instant::now() + SEND_SPACING;
+            while Instant::now() < next && !replies.delivered() {
+                session.pump(Instant::now() + Duration::from_millis(20))?;
+                drain(session, &mut replies);
+            }
+            if replies.delivered() {
+                break;
+            }
         }
         let deadline = Instant::now() + REPLY_WINDOW;
         while Instant::now() < deadline && !replies.settled() {
@@ -484,10 +569,16 @@ impl Cloud {
             drain(session, &mut replies);
         }
         let seal = session.seal();
+        timings.delivered_ms = replies.delivered_at.and_then(since);
+        timings.answered_ms = replies.answered_at.and_then(since);
         replies
             .finish(who)
-            .map(|actuation| Actuation { seal, ..actuation })
-            .map_err(|error| format!("{error} (sent {seal})"))
+            .map(|actuation| Actuation {
+                seal,
+                timings,
+                ..actuation
+            })
+            .map_err(|error| format!("{error} (sent {seal}; {timings})"))
     }
 }
 
@@ -653,8 +744,14 @@ mod tests {
         let mut replies = Replies::default();
         replies.sent(4);
         replies.sent(5);
-        replies.note(&Event::Acked(5), 0, 9);
+        assert!(!replies.delivered(), "nothing acknowledged yet: send again");
         replies.note(&Event::Acked(77), 0, 9);
+        assert!(
+            !replies.delivered(),
+            "an ACK of somebody else's packet is not ours"
+        );
+        replies.note(&Event::Acked(5), 0, 9);
+        assert!(replies.delivered(), "one ACK: no more sends");
         assert!(!replies.settled());
         let outcome = replies.finish(&who()).unwrap();
         assert_eq!(
@@ -664,6 +761,7 @@ mod tests {
                 result_code: None,
                 reply: None,
                 seal: p2p::Seal::None,
+                timings: Timings::default(),
             }
         );
     }
@@ -819,6 +917,7 @@ mod tests {
             result_code: None,
             reply: None,
             seal: p2p::Seal::None,
+            timings: Timings::default(),
         };
         assert_eq!(none.to_string(), "5 sends acknowledged, no answer");
         let clear = Actuation {
@@ -837,10 +936,29 @@ mod tests {
                 fields: vec![],
             }),
             seal: p2p::Seal::None,
+            timings: Timings::default(),
         };
         assert_eq!(
             answered.to_string(),
             "2 sends acknowledged, result 0, the lock answered 0"
+        );
+        // Where the time went, so a slow command says which part was slow.
+        let timed = Actuation {
+            acknowledged_sends: 1,
+            seal: p2p::Seal::Clear,
+            timings: Timings {
+                dsk_ms: Some(0),
+                connected_ms: Some(1_240),
+                keyed_ms: Some(1_480),
+                delivered_ms: Some(1_530),
+                answered_ms: None,
+            },
+            ..answered.clone()
+        };
+        assert_eq!(
+            timed.to_string(),
+            "1 sends acknowledged in the clear, result 0, the lock answered 0 \
+             (key 0.0s, connected 1.2s, keyed 1.5s, delivered 1.5s)"
         );
     }
 }
