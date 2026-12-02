@@ -147,14 +147,15 @@ impl Device {
     }
 
     /// A smart lock's auto-lock setting as last reported, or `None` when the
-    /// listing says nothing about it. eufy-security-client reads it from the
-    /// device's parameters: 6500 whether it is on, 6600 its delay in seconds
-    /// (60 when unstated, that client's default), 6501 whether a daily
+    /// listing does not say both whether it is on and after how long.
+    /// eufy-security-client reads it from the device's parameters: 6500
+    /// whether it is on, 6600 its delay in seconds, 6501 whether a daily
     /// window confines it, 6601 and 6602 that window's start and end as
-    /// four hex digits, hour then minute ("0600"; 06:00 and 23:00 when
-    /// unstated). Only 6500 decides whether there is a setting at all: the
-    /// rest fill in a frame that must carry all five
-    /// ([`crate::ff09::AutoLock`]).
+    /// four hex digits, hour then minute ("0600"; off, 06:00 and 23:00 when
+    /// unstated, that client's defaults). The delay is never guessed: a
+    /// setting is sent whole ([`crate::ff09::AutoLock`]), so a guessed delay
+    /// would change the lock's own when it was only meant to be switched off
+    /// and on again.
     pub fn auto_lock(&self) -> Option<crate::ff09::AutoLock> {
         let flag = |id: u32| match self.params.get(&id)?.trim() {
             "1" | "true" => Some(true),
@@ -175,11 +176,7 @@ impl Device {
         };
         Some(crate::ff09::AutoLock {
             enabled: flag(6500)?,
-            seconds: self
-                .params
-                .get(&6600)
-                .and_then(|value| value.trim().parse().ok())
-                .unwrap_or(60),
+            seconds: self.params.get(&6600)?.trim().parse().ok()?,
             schedule: flag(6501).unwrap_or(false),
             schedule_start: clock(6601, (6, 0)),
             schedule_end: clock(6602, (23, 0)),
@@ -1008,24 +1005,26 @@ mod tests {
                 schedule_end: (22, 0),
             })
         );
-        // Off, with nothing else stated: the defaults eufy-security-client
-        // fills a frame with.
-        let off = listing(json!({"6500": "0"}));
+        // Off after 45 s, nothing else stated: the window's defaults.
+        let off = listing(json!({"6500": "0", "6600": "45"}));
         assert_eq!(
             off.auto_lock(),
             Some(crate::ff09::AutoLock {
                 enabled: false,
-                seconds: 60,
+                seconds: 45,
                 schedule: false,
                 schedule_start: (6, 0),
                 schedule_end: (23, 0),
             })
         );
+        // On, with no delay stated: not a setting — a guessed delay would be
+        // sent back to the lock as its own.
+        assert_eq!(listing(json!({"6500": "1"})).auto_lock(), None);
         // No word on whether it is on is no setting, whatever else is said.
         assert_eq!(listing(json!({"6600": "30"})).auto_lock(), None);
         assert_eq!(listing(json!({"6500": "maybe"})).auto_lock(), None);
         // A window that is not a time falls back rather than inventing one.
-        let odd = listing(json!({"6500": "1", "6601": "3000", "6602": "zz"}));
+        let odd = listing(json!({"6500": "1", "6600": "30", "6601": "3000", "6602": "zz"}));
         let odd = odd.auto_lock().unwrap();
         assert_eq!((odd.schedule_start, odd.schedule_end), ((6, 0), (23, 0)));
     }
