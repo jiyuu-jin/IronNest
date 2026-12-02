@@ -39,6 +39,12 @@ type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 pub const API_ON_OFF_LOCK: u32 = 6018;
 /// The frame opcode for lock/unlock.
 pub const OPCODE_ON_OFF_LOCK: u16 = 35;
+/// The envelope `apiCommand` for setting one of a lock's parameters
+/// (eufy-security-client's `SmartLockCommand.SET_LOCK_PARAM`).
+pub const API_SET_LOCK_PARAM: u32 = 6015;
+/// The frame opcode for setting a lock parameter (its
+/// `SmartLockBleCommandFunctionType2.SET_LOCK_PARAM`).
+pub const OPCODE_SET_LOCK_PARAM: u16 = 52;
 /// The inner command of the P2P `SET_PAYLOAD` envelope that carries a frame.
 pub const CMD_TRANSFER_PAYLOAD: u32 = 1940;
 
@@ -220,6 +226,87 @@ pub fn lock_frame_now(lock: bool, who: &Identity, padding: Padding) -> Result<Fr
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as u32);
     lock_frame_padded(lock, who, now, random_nonce(), now, padding)
+}
+
+/// A smart lock's auto-lock setting: whether it locks itself, how many
+/// seconds after unlocking, and the daily window it is confined to when
+/// `schedule` is on (hours and minutes, 24-hour clock).
+///
+/// The lock takes the five together: eufy-security-client's
+/// `encodeCmdSetSmartLockParamAutoLock` writes every one of them whichever
+/// property changed, from the device's current values — so a change to one
+/// is a whole setting built from what the lock last reported
+/// ([`crate::cloud::Device::auto_lock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoLock {
+    pub enabled: bool,
+    pub seconds: u16,
+    pub schedule: bool,
+    pub schedule_start: (u8, u8),
+    pub schedule_end: (u8, u8),
+}
+
+/// The frame that sets a lock's auto-lock (opcode 52, `apiCommand` 6015),
+/// with its fields as eufy-security-client writes them:
+///
+/// ```text
+/// A1 04 <unix time u32 LE>
+/// A2 len <admin_user_id ASCII>
+/// A3 01 00                         which parameter: 0 = auto-lock
+/// A4 01 <1 = on, 0 = off>
+/// A5 02 <seconds u16 LE>
+/// A6 01 <1 = schedule on, 0 = off>
+/// A7 02 <start hour, minute>
+/// A8 02 <end hour, minute>
+/// ```
+pub fn auto_lock_frame(
+    setting: &AutoLock,
+    who: &Identity,
+    unix_time: u32,
+    nonce: u32,
+    seq_num: u32,
+    padding: Padding,
+) -> Result<Frame, String> {
+    check_identity(&who.admin_user_id, &who.device_serial)?;
+    let (start, end) = (setting.schedule_start, setting.schedule_end);
+    if start.0 > 23 || start.1 > 59 || end.0 > 23 || end.1 > 59 {
+        return Err("ff09: an auto-lock schedule time out of range".into());
+    }
+    let tlv = write_tlv(&[
+        unix_time.to_le_bytes().to_vec(),
+        who.admin_user_id.as_bytes().to_vec(),
+        vec![0],
+        vec![u8::from(setting.enabled)],
+        setting.seconds.to_le_bytes().to_vec(),
+        vec![u8::from(setting.schedule)],
+        vec![start.0, start.1],
+        vec![end.0, end.1],
+    ])?;
+    let plain = match padding {
+        Padding::AppZeroPad => zero_pad(&tlv),
+        Padding::Pkcs7Only => tlv,
+    };
+    Ok(assemble(
+        OPCODE_SET_LOCK_PARAM,
+        API_SET_LOCK_PARAM,
+        &plain,
+        &who.admin_user_id,
+        &who.device_serial,
+        unix_time | nonce,
+        seq_num,
+    ))
+}
+
+/// [`auto_lock_frame`] stamped now, with a fresh nonce.
+pub fn auto_lock_frame_now(
+    setting: &AutoLock,
+    who: &Identity,
+    padding: Padding,
+) -> Result<Frame, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as u32);
+    auto_lock_frame(setting, who, now, random_nonce(), now, padding)
 }
 
 /// A frame as a device would answer: `plain` under `opcode`, keyed by its
@@ -568,6 +655,76 @@ mod tests {
         );
         assert!(decrypt_frame("0000", 7, &who.admin_user_id, &who.device_serial).is_err());
         assert!(parse_reply(&[]).is_err());
+    }
+
+    /// The auto-lock frame carries the five settings in the order and widths
+    /// eufy-security-client's `encodeCmdSetSmartLockParamAutoLock` writes,
+    /// under the set-parameter opcode, and the lock-side key opens it.
+    #[test]
+    fn the_auto_lock_frame_carries_every_setting_in_order() {
+        let who = identity();
+        let setting = AutoLock {
+            enabled: false,
+            seconds: 30,
+            schedule: true,
+            schedule_start: (6, 0),
+            schedule_end: (23, 5),
+        };
+        let frame =
+            auto_lock_frame(&setting, &who, UNIX_TIME, 7, SEQ_NUM, Padding::Pkcs7Only).unwrap();
+        assert_eq!(frame.api_command, API_SET_LOCK_PARAM);
+        assert_eq!(frame.time, UNIX_TIME | 7);
+        assert_eq!(frame_opcode(&frame.lock_payload), Some((52, 0x4000)));
+        let plain = decrypt_frame(
+            &frame.lock_payload,
+            frame.time,
+            &who.admin_user_id,
+            &who.device_serial,
+        )
+        .unwrap();
+        let mut expected = vec![0xa1, 4];
+        expected.extend_from_slice(&UNIX_TIME.to_le_bytes());
+        expected.extend_from_slice(&[0xa2, 40]);
+        expected.extend_from_slice(who.admin_user_id.as_bytes());
+        expected.extend_from_slice(&[
+            0xa3, 1, 0, // auto-lock
+            0xa4, 1, 0, // off
+            0xa5, 2, 30, 0, // 30 s, little-endian
+            0xa6, 1, 1, // schedule on
+            0xa7, 2, 6, 0, // 06:00
+            0xa8, 2, 23, 5, // 23:05
+        ]);
+        assert_eq!(plain, expected);
+        let on = AutoLock {
+            enabled: true,
+            seconds: 300,
+            ..setting
+        };
+        let plain = decrypt_frame(
+            &auto_lock_frame(&on, &who, UNIX_TIME, 7, SEQ_NUM, Padding::Pkcs7Only)
+                .unwrap()
+                .lock_payload,
+            UNIX_TIME | 7,
+            &who.admin_user_id,
+            &who.device_serial,
+        )
+        .unwrap();
+        let at = 2 + 4 + 2 + 40 + 3;
+        assert_eq!(&plain[at..at + 7], &[0xa4, 1, 1, 0xa5, 2, 0x2c, 0x01]);
+    }
+
+    #[test]
+    fn an_auto_lock_frame_refuses_a_time_that_is_not_one() {
+        let setting = AutoLock {
+            enabled: true,
+            seconds: 30,
+            schedule: false,
+            schedule_start: (24, 0),
+            schedule_end: (23, 0),
+        };
+        assert!(
+            auto_lock_frame(&setting, &identity(), UNIX_TIME, 0, 0, Padding::Pkcs7Only).is_err()
+        );
     }
 
     #[test]

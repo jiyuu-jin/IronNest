@@ -35,6 +35,11 @@
 //! as eufy-security-client reads a smart lock's: opened under the key time
 //! it carries (not ours), its first byte a signed return code, 0 = done.
 //!
+//! **Settings travel the same way.** [`Cloud::set_auto_lock`] sends the
+//! set-parameter frame (opcode 52, `apiCommand` 6015) through the same
+//! session, seal and sends, as eufy-security-client's `setSmartLockParams`
+//! sends it to the C220 family; its answer is matched by that opcode.
+//!
 //! **The C220 family** ([`SMART_LOCK_SERIALS`]) is framed as
 //! eufy-security-client frames it — the one public client shown driving a
 //! C220 — rather than as the app frames a T8531: PKCS#7 the only padding,
@@ -332,8 +337,10 @@ struct LockAnswer {
 }
 
 /// Folds the session's events into what an actuation learned.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Replies {
+    /// The opcode the lock's answer frame carries: the command's own.
+    opcode: u16,
     sent: BTreeSet<u16>,
     acked: BTreeSet<u16>,
     result: Option<i32>,
@@ -343,7 +350,27 @@ pub struct Replies {
     answered_at: Option<Instant>,
 }
 
+impl Default for Replies {
+    /// The replies to a lock or unlock.
+    fn default() -> Self {
+        Self::answering(ff09::OPCODE_ON_OFF_LOCK)
+    }
+}
+
 impl Replies {
+    /// The replies to a command whose answer frame carries `opcode`.
+    pub fn answering(opcode: u16) -> Self {
+        Self {
+            opcode,
+            sent: BTreeSet::new(),
+            acked: BTreeSet::new(),
+            result: None,
+            answer: None,
+            delivered_at: None,
+            answered_at: None,
+        }
+    }
+
     /// Note that a send went out under DATA sequence number `seq`.
     pub fn sent(&mut self, seq: u16) {
         self.sent.insert(seq);
@@ -373,7 +400,7 @@ impl Replies {
                     return;
                 };
                 let lock_answer = ff09::frame_opcode(lock_payload)
-                    .is_some_and(|(opcode, _)| opcode == ff09::OPCODE_ON_OFF_LOCK);
+                    .is_some_and(|(opcode, _)| opcode == self.opcode);
                 let kept_is_ours = self.answer.as_ref().is_some_and(|a| a.time == key_time);
                 if let Some(time) = time
                     && lock_answer
@@ -444,7 +471,49 @@ impl Replies {
     }
 }
 
+/// What a command asks of a lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// Lock (`true`) or unlock.
+    Lock(bool),
+    /// Set its auto-lock.
+    AutoLock(ff09::AutoLock),
+}
+
+impl Order {
+    fn frame(&self, who: &ff09::Identity, padding: ff09::Padding) -> Result<ff09::Frame, String> {
+        match self {
+            Self::Lock(locked) => ff09::lock_frame_now(*locked, who, padding),
+            Self::AutoLock(setting) => ff09::auto_lock_frame_now(setting, who, padding),
+        }
+    }
+
+    fn opcode(&self) -> u16 {
+        match self {
+            Self::Lock(_) => ff09::OPCODE_ON_OFF_LOCK,
+            Self::AutoLock(_) => ff09::OPCODE_SET_LOCK_PARAM,
+        }
+    }
+}
+
 impl Cloud {
+    /// Set a smart lock's auto-lock over P2P: the same session, seal and
+    /// sends as [`Cloud::set_locked`], carrying the set-parameter frame
+    /// ([`ff09::auto_lock_frame`]) instead. Build `setting` from what the lock
+    /// last reported ([`Device::auto_lock`]) with only the part meant to
+    /// change changed: the lock takes all five fields at once.
+    ///
+    /// **Not yet seen working on a lock**: eufy-security-client sends this
+    /// exact frame (`setSmartLockParams`), but no command here has set a
+    /// parameter on real hardware.
+    pub fn set_auto_lock(
+        &mut self,
+        device: &Device,
+        setting: ff09::AutoLock,
+    ) -> Result<Actuation, String> {
+        self.order(device, Order::AutoLock(setting))
+    }
+
     /// Lock (`true`) or unlock (`false`) a smart lock over P2P.
     ///
     /// Answers once the device has acknowledged delivery of the command;
@@ -452,6 +521,10 @@ impl Cloud {
     /// P2P id, and a device that answers with a negative result. Blocks for
     /// up to about a minute and a half (connect, key, sends, replies).
     pub fn set_locked(&mut self, device: &Device, locked: bool) -> Result<Actuation, String> {
+        self.order(device, Order::Lock(locked))
+    }
+
+    fn order(&mut self, device: &Device, order: Order) -> Result<Actuation, String> {
         match lock_wire(device)? {
             Wire::Ff09 => {}
             Wire::VideoLockPayload => {
@@ -516,7 +589,7 @@ impl Cloud {
             &who,
             &account_id,
             (&station_serial, channel),
-            (locked, padding_of(device)),
+            (order, padding_of(device)),
             (started, timings),
         );
         session.close();
@@ -529,7 +602,7 @@ impl Cloud {
         who: &ff09::Identity,
         account_id: &str,
         (station_serial, channel): (&str, u8),
-        (locked, padding): (bool, ff09::Padding),
+        (order, padding): (Order, ff09::Padding),
         (started, mut timings): (Instant, Timings),
     ) -> Result<Actuation, String> {
         let since = |at: Instant| Some(at.saturating_duration_since(started).as_millis() as u64);
@@ -541,9 +614,9 @@ impl Cloud {
             )
             .map_err(|error| format!("{error} (after {timings})"))?;
         timings.keyed_ms = since(Instant::now());
-        let frame = ff09::lock_frame_now(locked, who, padding)?;
+        let frame = order.frame(who, padding)?;
         let (cmd, payload, m_value3) = transfer_command(&frame);
-        let mut replies = Replies::default();
+        let mut replies = Replies::answering(order.opcode());
         let drain = |session: &mut Session, replies: &mut Replies| {
             while let Some(event) = session.next_event() {
                 replies.note(&event, channel, frame.time);
@@ -895,6 +968,35 @@ mod tests {
         let outcome = replies.finish(&who).unwrap();
         assert_eq!(outcome.reply.unwrap().status, 0);
         assert_eq!(outcome.result_code, Some(0));
+    }
+
+    /// An auto-lock command is answered under its own opcode: the lock's
+    /// answer to a lock command (a late one, say) is not its answer.
+    #[test]
+    fn a_setting_is_answered_under_its_own_opcode() {
+        let who = who();
+        let mut replies = Replies::answering(ff09::OPCODE_SET_LOCK_PARAM);
+        replies.sent(1);
+        replies.note(&Event::Acked(1), 0, 5);
+        replies.note(&notify(lock_reply(&who, 0, 0x6a00_0f40)), 0, 5);
+        assert!(
+            !replies.settled(),
+            "a lock answer does not settle a setting"
+        );
+        let payload = ff09::test_reply_frame(
+            ff09::OPCODE_SET_LOCK_PARAM,
+            &[0, 0xa1, 0x01, 0x00],
+            &who.admin_user_id,
+            &who.device_serial,
+            0x6a00_0f41,
+        );
+        replies.note(
+            &notify(json!({"cmd": 1940, "payload": {"lock_payload": payload, "time": "6a000f41"}})),
+            0,
+            5,
+        );
+        assert!(replies.settled());
+        assert_eq!(replies.finish(&who).unwrap().reply.unwrap().status, 0);
     }
 
     /// A reply whose status is not 0 is the lock saying no.
