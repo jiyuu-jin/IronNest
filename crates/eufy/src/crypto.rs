@@ -62,13 +62,13 @@ fn hmac_hex(key: &[u8], message: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-fn random_iv() -> [u8; 16] {
+pub(crate) fn random_iv() -> [u8; 16] {
     let mut iv = [0u8; 16];
     OsRng.fill_bytes(&mut iv);
     iv
 }
 
-fn wrap_128(key: &[u8; 16], iv: [u8; 16], plaintext: &[u8]) -> String {
+pub(crate) fn wrap_128(key: &[u8; 16], iv: [u8; 16], plaintext: &[u8]) -> String {
     let ciphertext =
         Aes128CbcEnc::new(key.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plaintext);
     let mut out = iv.to_vec();

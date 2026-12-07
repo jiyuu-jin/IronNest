@@ -8,9 +8,18 @@
 //! sends a code (by email) and finishes with [`Cloud::submit_code`]. The
 //! token and session key can be kept ([`Session`]) and resumed, so a
 //! restart does not sign in (or ask for a code) again.
+//!
+//! The token and the session key do not last alike. The token lasts until
+//! the expiry the sign-in gave (kept as [`Session::token_expires_at`]), or
+//! until another sign-in with the same account and install id displaces it
+//! (the cloud holds about one session per pair). The cloud forgets a
+//! session key sooner, answering "get identity error": a new one is then
+//! exchanged with the token, as it is every 12 hours, and nothing signs in.
+//! [`session_ended`] tells an error that only a new sign-in mends.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -96,6 +105,28 @@ pub struct Session {
     /// empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub account_name: String,
+    /// When the auth token expires (Unix seconds), as the sign-in said;
+    /// 0 when it did not say, and for sessions kept before this was.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub token_expires_at: u64,
+    /// The host the sign-in's region lookup named for key exchanges, when
+    /// it named one, so a resumed session exchanges a new key where the
+    /// first one was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_host: Option<String>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl Session {
+    /// Whether the token is past the expiry the sign-in gave, at `now`
+    /// (Unix seconds). A session that was given none is never expired by
+    /// this: only eufy refusing it ends it.
+    pub fn expired(&self, now: u64) -> bool {
+        self.token_expires_at != 0 && now >= self.token_expires_at
+    }
 }
 
 impl std::fmt::Debug for Session {
@@ -308,6 +339,105 @@ fn unix_secs() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// How long a session key is used before a new one is exchanged (with the
+/// token, so the user stays bound to it). The cloud forgets a key-ident on
+/// its own schedule: a session resumed after days answers every call "get
+/// identity error" (4404) while its token is still good. mega-yfue's SDK
+/// exchanges a fresh key after 12 hours, and on that error.
+const KEY_RENEW_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// The start of every error that means eufy no longer takes the session's
+/// token, which only a new sign-in mends ([`session_ended`]).
+pub const SESSION_ENDED: &str = "eufy no longer accepts this session";
+
+const NOT_SIGNED_IN: &str = "not signed in";
+
+/// Whether an error from this client means the session is finished (eufy
+/// refused the token, or would not exchange a key with it), rather than
+/// that one call failed: the network, a busy cloud, a refused request.
+pub fn session_ended(error: &str) -> bool {
+    error.contains(SESSION_ENDED) || error == NOT_SIGNED_IN
+}
+
+/// One HTTP POST: url, body, headers to status and the JSON envelope. The
+/// seam tests answer in place of eufy.
+type Transport =
+    Arc<dyn Fn(&str, &str, &[(&str, String)]) -> Result<(u16, Value), String> + Send + Sync>;
+
+fn ureq_transport() -> Transport {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build();
+    Arc::new(move |url: &str, body: &str, headers: &[(&str, String)]| {
+        let mut request = agent.post(url);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        let (status, text) = match request.send_string(body) {
+            Ok(response) => (
+                response.status(),
+                response.into_string().unwrap_or_default(),
+            ),
+            Err(ureq::Error::Status(status, response)) => {
+                (status, response.into_string().unwrap_or_default())
+            }
+            Err(error) => return Err(format!("reaching {url}: {error}")),
+        };
+        Ok((
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        ))
+    })
+}
+
+/// A refused signed call, as the cloud answered it.
+struct Refusal {
+    status: u16,
+    code: Option<i64>,
+    message: String,
+}
+
+impl Refusal {
+    /// "get identity error" (code 4404, usually HTTP 463): the cloud no
+    /// longer knows the session key's ident. The token may be fine.
+    fn stale_key(&self) -> bool {
+        self.code == Some(4404)
+            || self.status == 463
+            || self.message.to_lowercase().contains("identity error")
+    }
+
+    /// A 401 whose code or words say the token is finished: displaced by
+    /// another sign-in of the same account and install id (26084), expired,
+    /// or unknown. mega-yfue's SDK reads it the same way: a 401 alone can be
+    /// a rate limit, and a `gtoken` complaint is a header fault.
+    fn token_refused(&self) -> bool {
+        if self.status != 401 {
+            return false;
+        }
+        let words = self.message.to_lowercase();
+        let about_the_token = words
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == "token");
+        self.code == Some(26084)
+            || words.contains("kicked")
+            || words.contains("unauthor")
+            || (about_the_token
+                && !words.contains("gtoken")
+                && (words.contains("expired")
+                    || words.contains("error")
+                    || words.contains("not exist")))
+    }
+
+    fn describe(&self, path: &str) -> String {
+        format!(
+            "{path} failed ({}/{}): {}",
+            self.status,
+            self.code.unwrap_or(-1),
+            self.message
+        )
+    }
+}
+
 /// A client of the eufy cloud.
 pub struct Cloud {
     config: Config,
@@ -320,7 +450,12 @@ pub struct Cloud {
     auth: Option<(String, String, String)>,
     /// The acting name the sign-in (or the kept session) named.
     account_name: String,
-    agent: ureq::Agent,
+    /// When the token expires (Unix seconds; 0: not said).
+    token_expires_at: u64,
+    /// When the session key in `key` was made (or picked up), for
+    /// [`KEY_RENEW_AFTER`].
+    key_made: Option<Instant>,
+    transport: Transport,
     /// DSK keys as last given, per station ([`DskKeys`]).
     dsk_keys: DskKeys,
 }
@@ -335,11 +470,18 @@ impl Cloud {
             life_key: None,
             auth: None,
             account_name: String::new(),
-            agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(20))
-                .build(),
+            token_expires_at: 0,
+            key_made: None,
+            transport: ureq_transport(),
             dsk_keys: DskKeys::default(),
         }
+    }
+
+    /// Answer every request with `transport` instead of the network.
+    #[cfg(test)]
+    fn with_transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
     }
 
     /// Pick up a kept session: no sign-in, no code.
@@ -351,10 +493,20 @@ impl Cloud {
         }
         let mut cloud = Self::new(config);
         cloud.region = session.region;
+        cloud.bootstrap_host = session.bootstrap_host;
         cloud.key = Some(session.key);
+        // Its age is not known: counted from now, as mega-yfue's SDK does; a
+        // key the cloud has already forgotten is exchanged on its refusal.
+        cloud.key_made = Some(Instant::now());
         cloud.auth = Some((session.user_id, session.account_user_id, session.auth_token));
         cloud.account_name = session.account_name;
+        cloud.token_expires_at = session.token_expires_at;
         cloud
+    }
+
+    /// When the token expires (Unix seconds), if the sign-in said.
+    pub fn token_expires_at(&self) -> Option<u64> {
+        (self.token_expires_at != 0).then_some(self.token_expires_at)
     }
 
     /// The session to keep, once signed in.
@@ -368,6 +520,8 @@ impl Cloud {
             key: self.key.clone()?,
             openudid: self.config.openudid(),
             account_name: self.account_name.clone(),
+            token_expires_at: self.token_expires_at,
+            bootstrap_host: self.bootstrap_host.clone(),
         })
     }
 
@@ -419,24 +573,7 @@ impl Cloud {
         body: &str,
         headers: &[(&str, String)],
     ) -> Result<(u16, Value), String> {
-        let mut request = self.agent.post(url);
-        for (name, value) in headers {
-            request = request.set(name, value);
-        }
-        let (status, text) = match request.send_string(body) {
-            Ok(response) => (
-                response.status(),
-                response.into_string().unwrap_or_default(),
-            ),
-            Err(ureq::Error::Status(status, response)) => {
-                (status, response.into_string().unwrap_or_default())
-            }
-            Err(error) => return Err(format!("reaching {url}: {error}")),
-        };
-        Ok((
-            status,
-            serde_json::from_str(&text).unwrap_or(Value::String(text)),
-        ))
+        (self.transport)(url, body, headers)
     }
 
     /// Find the account's region shard.
@@ -478,6 +615,7 @@ impl Cloud {
             "/openapi/oauth/key/exchange",
             crypto::MEGA_LOCAL_KEY_HEX,
         )?);
+        self.key_made = Some(Instant::now());
         Ok(())
     }
 
@@ -511,6 +649,14 @@ impl Cloud {
     }
 
     /// An encrypted, signed POST to `host`; the decrypted `data`.
+    ///
+    /// The session key is exchanged again (with the token) once it is
+    /// [`KEY_RENEW_AFTER`] old, and when the cloud answers that it no longer
+    /// knows it ("get identity error"), after which the call is sent once
+    /// more: the token outlives the key, and reading that refusal as a dead
+    /// session asked the owner to sign in again for nothing. Only a token
+    /// eufy refuses, or a key it will not exchange with the token, is an
+    /// ended session ([`session_ended`]).
     fn post_signed(
         &mut self,
         host: &str,
@@ -518,6 +664,80 @@ impl Cloud {
         body: &Value,
         authed: bool,
     ) -> Result<Value, String> {
+        let life = host.ends_with(".eufylife.com");
+        let with_token = authed && self.auth.is_some();
+        // A refusal on the sign-in itself is the sign-in's to report.
+        let judged = with_token && !path.contains("/passport/");
+        // A key eufy will not exchange with the token: the token is done
+        // (the network failing to ask is not).
+        let ended = |error: String, before: &str| {
+            if error.starts_with("reaching ") || !judged {
+                error
+            } else {
+                format!("{SESSION_ENDED}: {before}a new key was refused: {error}")
+            }
+        };
+        let aged = !life
+            && self
+                .key_made
+                .is_some_and(|made| made.elapsed() >= KEY_RENEW_AFTER);
+        let missing = if life {
+            self.life_key.is_none()
+        } else {
+            self.key.is_none()
+        };
+        if with_token && (aged || missing) {
+            self.renew_key(host, life)
+                .map_err(|error| ended(error, ""))?;
+        }
+        let refusal = match self.post_signed_once(host, path, body, authed)? {
+            Ok(data) => return Ok(data),
+            Err(refusal) => refusal,
+        };
+        if with_token && refusal.stale_key() {
+            let before = format!("{}, and ", refusal.describe(path));
+            self.renew_key(host, life)
+                .map_err(|error| ended(error, &before))?;
+            return match self.post_signed_once(host, path, body, authed)? {
+                Ok(data) => Ok(data),
+                Err(again) if judged && (again.stale_key() || again.token_refused()) => {
+                    Err(format!("{SESSION_ENDED}: {}", again.describe(path)))
+                }
+                Err(again) => Err(again.describe(path)),
+            };
+        }
+        if judged && refusal.token_refused() {
+            return Err(format!("{SESSION_ENDED}: {}", refusal.describe(path)));
+        }
+        Err(refusal.describe(path))
+    }
+
+    /// Exchange a new session key for `host` (the data host's own, or the
+    /// API's), with the token.
+    fn renew_key(&mut self, host: &str, life: bool) -> Result<(), String> {
+        if life {
+            self.life_key = None;
+            self.life_key = Some(self.exchange(
+                host,
+                "/v3/openapi/oauth/key/exchange",
+                crypto::EUFYLIFE_LOCAL_KEY_HEX,
+            )?);
+        } else {
+            self.key = None;
+            self.exchange_key()?;
+        }
+        Ok(())
+    }
+
+    /// One signed POST: the decrypted `data`, or how the cloud refused it.
+    /// `Err` when it could not be asked at all (the network, a key exchange).
+    fn post_signed_once(
+        &mut self,
+        host: &str,
+        path: &str,
+        body: &Value,
+        authed: bool,
+    ) -> Result<Result<Value, Refusal>, String> {
         let life = host.ends_with(".eufylife.com");
         let key = if life {
             if self.life_key.is_none() {
@@ -536,7 +756,11 @@ impl Cloud {
         };
         let encrypted = crypto::encrypt_body(body.to_string().as_bytes(), &key.share_key)?;
         let text_first = life || path.contains("/passport/");
-        let mut last = String::new();
+        let mut last = Refusal {
+            status: 0,
+            code: None,
+            message: String::new(),
+        };
         for content_type in if text_first {
             ["text/plain", "application/json"]
         } else {
@@ -564,27 +788,27 @@ impl Cloud {
                 self.post(&format!("https://{host}{path}"), &encrypted, &headers)?;
             let code = envelope.get("code").and_then(Value::as_i64);
             if status == 200 && code == Some(0) {
-                return match envelope.get("data") {
+                return Ok(Ok(match envelope.get("data") {
                     Some(Value::String(data)) if !data.is_empty() => {
                         let plain = crypto::decrypt_body(data, &key.share_key)?;
-                        Ok(serde_json::from_slice(&plain)
-                            .unwrap_or(Value::String(String::from_utf8_lossy(&plain).into())))
+                        serde_json::from_slice(&plain)
+                            .unwrap_or(Value::String(String::from_utf8_lossy(&plain).into()))
                     }
-                    Some(data) => Ok(data.clone()),
-                    None => Ok(Value::Null),
-                };
+                    Some(data) => data.clone(),
+                    None => Value::Null,
+                }));
             }
-            last = format!(
-                "{path} failed ({status}/{}): {}",
-                code.unwrap_or(-1),
-                envelope_message(&envelope)
-            );
+            last = Refusal {
+                status,
+                code,
+                message: envelope_message(&envelope),
+            };
             // A wrong content type is answered "signature invalid" (4416) or 400; anything else is final.
             if !(status == 400 || code == Some(4416) || code == Some(10000)) {
                 break;
             }
         }
-        Err(last)
+        Ok(Err(last))
     }
 
     fn passport_host(&self) -> String {
@@ -647,6 +871,7 @@ impl Cloud {
         let account = text(&["user_id", "userId"]).unwrap_or_else(|| user_id.clone());
         self.auth = Some((user_id, account, token));
         self.account_name = account_name_of(&self.config, &answer);
+        self.token_expires_at = expiry_of(&answer);
         let pending = answer
             .pointer("/fa_info/info")
             .and_then(Value::as_str)
@@ -685,10 +910,25 @@ impl Cloud {
         self.login_with(body, false)
     }
 
+    /// Ask eufy to trust this install, with the code that finished a
+    /// sign-in, as eufy-security-client does after its two-factor sign-in
+    /// (`/v1/app/trust_device/add` on the data host) so a later sign-in of
+    /// the same install is not asked for a code again. Not seen to work
+    /// against the mega API yet: a refusal changes nothing about the
+    /// session, so a caller reports it and carries on.
+    pub fn trust_this_install(&mut self, code: &str) -> Result<(), String> {
+        let body = json!({
+            "verify_code": code.trim(),
+            "transaction": (unix_secs() * 1000).to_string(),
+        });
+        self.request_security_app("/v1/app/trust_device/add", &body)
+            .map(|_| ())
+    }
+
     /// An authed call to `app-{service}-{region}.eufy.com{path}`.
     pub fn request(&mut self, service: &str, path: &str, body: &Value) -> Result<Value, String> {
         if self.auth.is_none() {
-            return Err("not signed in".to_string());
+            return Err(NOT_SIGNED_IN.to_string());
         }
         let host = format!("app-{service}-{}.eufy.com", self.region);
         self.post_signed(&host, path, body, true)
@@ -727,7 +967,7 @@ impl Cloud {
     /// An authed call to the security-app (`*.eufylife.com`) data host.
     pub fn request_security_app(&mut self, path: &str, body: &Value) -> Result<Value, String> {
         if self.auth.is_none() {
-            return Err("not signed in".to_string());
+            return Err(NOT_SIGNED_IN.to_string());
         }
         let host = self.security_app_host();
         self.post_signed(&host, path, body, true)
@@ -876,6 +1116,21 @@ fn cipher_of(answer: &Value, cipher_id: u16) -> Option<CipherKeys> {
     (chosen.ecc.is_some() || chosen.rsa.is_some()).then_some(chosen)
 }
 
+/// When a sign-in's token expires, Unix seconds (0: not said), from its
+/// `token_expires_at` (seconds, or milliseconds when it reads as such).
+fn expiry_of(answer: &Value) -> u64 {
+    let at = match answer.get("token_expires_at") {
+        Some(Value::Number(number)) => number.as_u64().unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse().unwrap_or(0),
+        _ => 0,
+    };
+    if at > 1_000_000_000_000 {
+        at / 1000
+    } else {
+        at
+    }
+}
+
 /// The acting name a sign-in gives the account: the config's (pinned name or
 /// email local part), else the answer's own `email` local part, else its
 /// `nick_name`.
@@ -917,6 +1172,7 @@ fn envelope_message(envelope: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
 
     #[test]
     fn a_listed_lock_reads_its_state_and_battery() {
@@ -1046,6 +1302,8 @@ mod tests {
             },
             openudid: "o".into(),
             account_name: String::new(),
+            token_expires_at: 0,
+            bootstrap_host: None,
         };
         let shown = format!("{session:?}");
         assert!(
@@ -1192,5 +1450,395 @@ mod tests {
         assert_eq!(cipher_of(&json!({"data": []}), 1), None);
         assert_eq!(cipher_of(&json!("text"), 1), None);
         assert!(!format!("{:?}", keys(Some("aa"), None)).contains("aa"));
+    }
+
+    /// A stand-in for eufy's cloud: answers each request from `answer`
+    /// (given the path, the `x-key-ident` sent, and whether a token went
+    /// with it) and records every path asked, with that ident and token.
+    struct FakeEufy {
+        asked: Arc<std::sync::Mutex<Vec<(String, String, bool)>>>,
+    }
+
+    type Answer = dyn Fn(&str, &str, bool) -> Result<(u16, Value), String> + Send + Sync;
+
+    impl FakeEufy {
+        fn new() -> Self {
+            Self {
+                asked: Arc::default(),
+            }
+        }
+
+        /// The transport, answering key exchanges itself and everything
+        /// else with `answer`.
+        fn transport(&self, answer: Arc<Answer>) -> Transport {
+            let asked = self.asked.clone();
+            Arc::new(move |url: &str, _body: &str, headers: &[(&str, String)]| {
+                let path = url
+                    .trim_start_matches("https://")
+                    .split_once('/')
+                    .map(|(_, path)| format!("/{path}"))
+                    .unwrap_or_default();
+                let header = |name: &str| {
+                    headers
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or_default()
+                };
+                let ident = header("x-key-ident");
+                let token = !header("x-auth-token").is_empty();
+                asked
+                    .lock()
+                    .unwrap()
+                    .push((path.clone(), ident.clone(), token));
+                if path.ends_with("/oauth/key/exchange") {
+                    // A scripted refusal, else eufy's key.
+                    return match answer(&path, &ident, token) {
+                        Err(unscripted) if unscripted == "not scripted" => {
+                            Ok(key_exchange_answer(&path))
+                        }
+                        other => other,
+                    };
+                }
+                answer(&path, &ident, token)
+            })
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(path, _, _)| path.clone())
+                .collect()
+        }
+
+        fn asked(&self) -> Vec<(String, String, bool)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    /// What eufy answers a key exchange: its public key, wrapped under the
+    /// bootstrap key the path uses.
+    fn key_exchange_answer(path: &str) -> (u16, Value) {
+        let local_hex = if path.starts_with("/v3/") {
+            crypto::EUFYLIFE_LOCAL_KEY_HEX
+        } else {
+            crypto::MEGA_LOCAL_KEY_HEX
+        };
+        let local: [u8; 16] = hex::decode(local_hex).unwrap().try_into().unwrap();
+        let secret = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+        let public = hex::encode(
+            p256::PublicKey::from(&secret)
+                .to_encoded_point(false)
+                .as_bytes(),
+        );
+        let wrapped = crypto::wrap_128(&local, crypto::random_iv(), public.as_bytes());
+        (
+            200,
+            json!({"code": 0, "data": {"server_public_key": wrapped}}),
+        )
+    }
+
+    /// The answer a key exchange gets unless a test scripts another.
+    fn not_scripted() -> Result<(u16, Value), String> {
+        Err("not scripted".to_string())
+    }
+
+    fn ok(data: Value) -> Result<(u16, Value), String> {
+        Ok((200, json!({"code": 0, "data": data})))
+    }
+
+    fn listing() -> Value {
+        json!({"devices": [{"device_sn": "T8506P0000000000", "params": {"6000": "4"}}]})
+    }
+
+    /// A session as a sign-in keeps it, bound to key ident `old`.
+    fn kept_session() -> Session {
+        Session {
+            region: "us-pr".into(),
+            user_id: "u".into(),
+            account_user_id: "a".into(),
+            auth_token: "t".into(),
+            key: SessionKey {
+                key_ident: "old".into(),
+                share_key: "0".repeat(32),
+            },
+            openudid: "0123456789abcdef".into(),
+            account_name: "someone".into(),
+            token_expires_at: 4_000_000_000,
+            bootstrap_host: None,
+        }
+    }
+
+    fn resumed(fake: &FakeEufy, answer: Arc<Answer>) -> Cloud {
+        Cloud::resume(Config::new("", ""), kept_session()).with_transport(fake.transport(answer))
+    }
+
+    /// A restart resumes the kept session: its key and token are used as
+    /// they are, with no sign-in and no new key.
+    #[test]
+    fn a_resumed_session_lists_devices_with_no_sign_in() {
+        let fake = FakeEufy::new();
+        let mut cloud = resumed(
+            &fake,
+            Arc::new(|path, _, _| match path {
+                "/app/house/get_devs_list" => ok(listing()),
+                "/app/house/get_house_list" => ok(json!({"house_infos": []})),
+                _ => not_scripted(),
+            }),
+        );
+        let devices = cloud.devices().expect("listed");
+        assert_eq!(devices.len(), 1);
+        assert!(
+            fake.paths()
+                .iter()
+                .all(|path| !path.contains("/passport/") && !path.ends_with("/key/exchange")),
+            "{:?}",
+            fake.paths()
+        );
+        assert!(
+            fake.asked()
+                .iter()
+                .all(|(_, ident, token)| ident == "old" && *token)
+        );
+        assert_eq!(
+            cloud.session(),
+            Some(kept_session()),
+            "nothing to keep anew"
+        );
+    }
+
+    /// The fault behind "get identity error — sign in again" (2026-12):
+    /// eufy forgets a session key while the token is still good. The key
+    /// is exchanged again with the token and the call carries on; nothing
+    /// signs in.
+    #[test]
+    fn a_forgotten_session_key_is_exchanged_again_and_the_call_carries_on() {
+        let fake = FakeEufy::new();
+        let mut cloud = resumed(
+            &fake,
+            Arc::new(|path, ident, _| match path {
+                _ if path.ends_with("/key/exchange") => not_scripted(),
+                _ if ident == "old" => {
+                    Ok((463, json!({"code": 4404, "msg": "get identity error"})))
+                }
+                "/app/house/get_devs_list" => ok(listing()),
+                "/app/house/get_house_list" => ok(json!({"house_infos": []})),
+                _ => not_scripted(),
+            }),
+        );
+        let devices = cloud.devices().expect("listed after a new key");
+        assert_eq!(devices[0].locked(), Some(true));
+        let asked = fake.asked();
+        let exchanges: Vec<_> = asked
+            .iter()
+            .filter(|(path, _, _)| path.ends_with("/key/exchange"))
+            .collect();
+        assert_eq!(exchanges.len(), 1, "one new key: {asked:?}");
+        assert!(
+            exchanges[0].2,
+            "exchanged with the token, so it stays bound to the user"
+        );
+        assert!(
+            asked
+                .iter()
+                .all(|(path, _, _)| !path.contains("/passport/")),
+            "never signed in: {asked:?}"
+        );
+        let kept = cloud.session().expect("a session");
+        assert_ne!(kept.key.key_ident, "old", "the new key is the one to keep");
+        assert_eq!(kept.auth_token, "t", "the token is unchanged");
+        assert_eq!(kept.token_expires_at, 4_000_000_000);
+    }
+
+    /// A key past [`KEY_RENEW_AFTER`] is replaced before eufy refuses it.
+    #[test]
+    fn an_old_session_key_is_renewed_before_it_is_refused() {
+        let fake = FakeEufy::new();
+        let mut cloud = resumed(
+            &fake,
+            Arc::new(|path, ident, _| match path {
+                _ if path.ends_with("/key/exchange") => not_scripted(),
+                _ if ident == "old" => panic!("the old key was used for {path}"),
+                "/app/house/get_devs_list" => ok(listing()),
+                "/app/house/get_house_list" => ok(json!({"house_infos": []})),
+                _ => not_scripted(),
+            }),
+        );
+        cloud.key_made = Instant::now().checked_sub(KEY_RENEW_AFTER + Duration::from_secs(1));
+        assert_eq!(cloud.devices().expect("listed").len(), 1);
+        assert_eq!(fake.paths()[0], "/openapi/oauth/key/exchange");
+        // ... and a fresh key is not exchanged again.
+        let before = fake.paths().len();
+        cloud.devices().expect("listed");
+        assert!(
+            fake.paths()[before..]
+                .iter()
+                .all(|path| !path.ends_with("/key/exchange"))
+        );
+    }
+
+    /// A token eufy refuses (another sign-in of the same install displaced
+    /// it) is an ended session; one call failing is not.
+    #[test]
+    fn only_a_refused_token_is_an_ended_session() {
+        let refused = |status: u16, body: Value| -> Arc<Answer> {
+            Arc::new(move |path, _, _| {
+                if path.ends_with("/key/exchange") {
+                    not_scripted()
+                } else {
+                    Ok((status, body.clone()))
+                }
+            })
+        };
+        let error_of = |answer: Arc<Answer>| {
+            let fake = FakeEufy::new();
+            let error = resumed(&fake, answer).devices().unwrap_err();
+            assert!(
+                fake.paths().iter().all(|path| !path.contains("/passport/")),
+                "nothing signs in"
+            );
+            error
+        };
+        let kicked = error_of(refused(
+            401,
+            json!({"code": 26084, "msg": "token does not exist because it was kicked out"}),
+        ));
+        assert!(session_ended(&kicked), "{kicked}");
+        let expired = error_of(refused(401, json!({"code": 401, "msg": "token error"})));
+        assert!(session_ended(&expired), "{expired}");
+        // A header fault on a good token, a busy cloud, a rate limit: not ended.
+        for (status, body) in [
+            (
+                401,
+                json!({"code": 401, "msg": "token = x, gtoken not equal userid error"}),
+            ),
+            (500, json!({"code": 500, "msg": "internal error"})),
+            (401, json!({"code": 100028, "msg": "too many requests"})),
+        ] {
+            let error = error_of(refused(status, body));
+            assert!(!session_ended(&error), "{error}");
+        }
+        // The network: not ended.
+        let error = error_of(Arc::new(|_, _, _| {
+            Err("reaching https://example.invalid: timed out".to_string())
+        }));
+        assert!(!session_ended(&error), "{error}");
+        assert!(session_ended(
+            &Cloud::new(Config::new("", ""))
+                .request("house", "/x", &json!({}))
+                .unwrap_err()
+        ));
+    }
+
+    /// A forgotten key the token cannot renew is an ended session; a key
+    /// renewed and still refused too.
+    #[test]
+    fn a_key_the_token_cannot_renew_is_an_ended_session() {
+        let fake = FakeEufy::new();
+        let error = resumed(
+            &fake,
+            Arc::new(|path, _, _| {
+                if path.ends_with("/key/exchange") {
+                    Ok((401, json!({"code": 26084, "msg": "kicked out"})))
+                } else {
+                    Ok((463, json!({"code": 4404, "msg": "get identity error"})))
+                }
+            }),
+        )
+        .devices()
+        .unwrap_err();
+        assert!(session_ended(&error), "{error}");
+        let fake = FakeEufy::new();
+        let error = resumed(
+            &fake,
+            Arc::new(|path, _, _| {
+                if path.ends_with("/key/exchange") {
+                    not_scripted()
+                } else {
+                    Ok((463, json!({"code": 4404, "msg": "get identity error"})))
+                }
+            }),
+        )
+        .devices()
+        .unwrap_err();
+        assert!(session_ended(&error), "{error}");
+        // The network failing during the new exchange: not ended.
+        let fake = FakeEufy::new();
+        let error = resumed(
+            &fake,
+            Arc::new(|path, _, _| {
+                if path.ends_with("/key/exchange") {
+                    Err("reaching https://example.invalid: timed out".to_string())
+                } else {
+                    Ok((463, json!({"code": 4404, "msg": "get identity error"})))
+                }
+            }),
+        )
+        .devices()
+        .unwrap_err();
+        assert!(!session_ended(&error), "{error}");
+    }
+
+    /// A sign-in keeps the token's expiry and the key-exchange host, so a
+    /// resumed session carries both; an older session still reads.
+    #[test]
+    fn a_sign_in_keeps_when_its_token_expires() {
+        let fake = FakeEufy::new();
+        let mut cloud = Cloud::new(Config::new("someone@example.com", "pw")).with_transport(
+            fake.transport(Arc::new(|path, _, _| match path {
+                "/passport/estimate_domain" => Ok((
+                    200,
+                    json!({"code": 0, "data": {"domain": "app-openapi-us-pr.example.com"}}),
+                )),
+                "/passport/login" => ok(json!({
+                    "user_id": "u", "auth_token": "t", "token_expires_at": 1_900_000_000u64,
+                    "email": "someone@example.com",
+                })),
+                _ => not_scripted(),
+            })),
+        );
+        assert_eq!(cloud.login(), Ok(Login::Done));
+        let kept = cloud.session().expect("signed in");
+        assert_eq!(kept.token_expires_at, 1_900_000_000);
+        assert_eq!(cloud.token_expires_at(), Some(1_900_000_000));
+        assert_eq!(
+            kept.bootstrap_host.as_deref(),
+            Some("app-openapi-us-pr.example.com")
+        );
+        assert!(!kept.expired(1_899_999_999));
+        assert!(kept.expired(1_900_000_000));
+        let text = serde_json::to_string(&kept).expect("json");
+        let back: Session = serde_json::from_str(&text).expect("reads back");
+        let resumed = Cloud::resume(Config::new("", ""), back);
+        assert_eq!(resumed.session(), Some(kept.clone()));
+        // A session kept before either existed reads, expiring never by
+        // this, and an absent value is not written.
+        let mut old = serde_json::to_value(&kept).expect("json");
+        let object = old.as_object_mut().unwrap();
+        object.remove("token_expires_at");
+        object.remove("bootstrap_host");
+        let old: Session = serde_json::from_value(old).expect("an older session reads");
+        assert_eq!(
+            (old.token_expires_at, old.bootstrap_host.clone()),
+            (0, None)
+        );
+        assert!(!old.expired(u64::MAX));
+        let text = serde_json::to_string(&old).expect("json");
+        assert!(
+            !text.contains("token_expires_at") && !text.contains("bootstrap_host"),
+            "{text}"
+        );
+        assert_eq!(
+            expiry_of(&json!({"token_expires_at": "1900000000"})),
+            1_900_000_000
+        );
+        assert_eq!(
+            expiry_of(&json!({"token_expires_at": 1_900_000_000_000u64})),
+            1_900_000_000
+        );
+        assert_eq!(expiry_of(&json!({})), 0);
     }
 }

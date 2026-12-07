@@ -21,6 +21,19 @@ for device in cloud.devices()? {
 }
 ```
 
+## How long a session lasts
+
+A kept `Session` is resumed with `Cloud::resume` and never signs in by
+itself. Its token lasts until `Session::token_expires_at` (what the sign-in
+said), or until another sign-in with the same account and install id
+(`openudid`) displaces it. Its session key the cloud forgets sooner; the
+client then exchanges a new one with the token (and does every 12 hours),
+so the key in a kept session may be stale and still resume. An error that
+only a new sign-in mends reads `eufy::session_ended(&error)`.
+`Cloud::trust_this_install(code)` asks eufy to trust the install after a
+code (eufy-security-client's trusted device), not yet seen to work on this
+API.
+
 ## Locking
 
 ```rust

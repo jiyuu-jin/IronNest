@@ -13,5 +13,5 @@ pub mod ff09;
 pub mod lock;
 pub mod p2p;
 
-pub use cloud::{Cloud, Config, Device, Login, Session};
+pub use cloud::{Cloud, Config, Device, Login, SESSION_ENDED, Session, session_ended};
 pub use lock::{Actuation, Wire};
